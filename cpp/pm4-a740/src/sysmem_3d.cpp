@@ -1500,7 +1500,7 @@ NmEmitStatus emit_sysmem_render_pass_begin_mrt(IbWriter &writer, const NmRenderP
         .depth_cache_size = CCU_CACHE_SIZE_FULL,
         .depth_offset = 0,
         .color_cache_size = CCU_CACHE_SIZE_FULL,
-        .color_offset = 0x180000u,
+        .color_offset = writer.sysmem_color_ccu_offset(),
     );
     // All targets in SYSMEM (golden sub1:3077 RB_BUFFER_CNTL = 0x3ff).
     const auto buf_cntl = RB_BUFFER_CNTL(
@@ -4291,6 +4291,12 @@ NmEmitStatus emit_sysmem_lrz_begin(IbWriter &writer, uint64_t lrz_scratch_va,
     const uint32_t w = rp.render_width;
     const uint32_t h = rp.render_height;
     if (w == 0u || h == 0u) {
+        return NM_EMIT_OK;
+    }
+    // A740 LRZ metadata is not useful for sub-16x16 mip views and the hardware path can
+    // hang while clearing the fast-clear state for those tiny depth surfaces. Keep the
+    // ordinary depth path for these views instead of emitting LRZ_CLEAR/enable.
+    if (w < 16u || h < 16u) {
         return NM_EMIT_OK;
     }
     // Exact Mesa fdl6_lrz_layout_init<A7XX> & fdl6_lrz_get_fc_size<A7XX> (1x, 1 layer).
