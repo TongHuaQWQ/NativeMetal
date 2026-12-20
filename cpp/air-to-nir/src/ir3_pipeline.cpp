@@ -142,11 +142,18 @@ bool block_is_inside_any_loop(const nir_block *blk) {
 }
 
 void mark_readonly_global_loads(nir_shader *nir) {
-    static const bool s_enable = []() {
+    // Raw 64-bit load_global (`ldg`) has no hardware bounds check: hoisting it into `shps..shpe`
+    // via `nir_opt_preamble` (gated by ACCESS_CAN_REORDER) or `ir3_nir_lower_const_global_loads`
+    // (`ldg.k`, gated by ACCESS_NON_WRITEABLE | ACCESS_CAN_SPECULATE) runs unconditionally before
+    // per-lane `kill`/discard and null-pointer guards on Tier-2 argument-buffer pointers, causing
+    // SMMU translation faults (e.g. VFX particle lighting `globals + 16`).
+    // Keep read-only global loads marked ACCESS_NON_WRITEABLE by default without ACCESS_CAN_REORDER
+    // or ACCESS_CAN_SPECULATE; allow opt-in ACCESS_CAN_REORDER only when explicitly requested via
+    // NM_AIR_PREAMBLE_GLOBAL_OPT=1 (still never ACCESS_CAN_SPECULATE).
+    static const bool s_allow_preamble_hoist = []() {
         const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
-        return !e || !e[0] || e[0] != '0';
+        return e && e[0] == '1' && e[1] == '\0';
     }();
-    if (!s_enable) return;
     static const bool s_per_slot = []() {
         const char *e = std::getenv("NM_AIR_RO_GLOBAL_PER_SLOT");
         return e && e[0] == '1';
@@ -216,14 +223,13 @@ void mark_readonly_global_loads(nir_shader *nir) {
 
     const bool can_per_slot = s_per_slot && !has_device_barrier && !has_unknown_write;
     nir_foreach_function_impl (impl, nir) {
-        nir_block *entry_block = nir_start_block(impl);
         nir_foreach_block (block, impl) {
-            const bool is_entry = (block == entry_block);
             nir_foreach_instr (instr, block) {
                 if (instr->type != nir_instr_type_intrinsic) continue;
                 nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
                 if (intr->intrinsic == nir_intrinsic_load_global) {
                     unsigned acc = static_cast<unsigned>(nir_intrinsic_access(intr));
+                    acc &= ~static_cast<unsigned>(ACCESS_CAN_SPECULATE);
                     bool mark_ro = !has_global_write;
                     if (!mark_ro && can_per_slot) {
                         uint32_t va_slot = 0u;
@@ -234,12 +240,14 @@ void mark_readonly_global_loads(nir_shader *nir) {
                         }
                     }
                     if (mark_ro) {
-                        acc |= ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER;
-                    }
-                    if (is_entry &&
-                        (acc & (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) ==
-                            (ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)) {
-                        acc |= ACCESS_CAN_SPECULATE;
+                        acc |= ACCESS_NON_WRITEABLE;
+                        if (s_allow_preamble_hoist) {
+                            acc |= ACCESS_CAN_REORDER;
+                        } else {
+                            acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
+                        }
+                    } else if (!s_allow_preamble_hoist) {
+                        acc &= ~static_cast<unsigned>(ACCESS_CAN_REORDER);
                     }
                     nir_intrinsic_set_access(intr, static_cast<enum gl_access_qualifier>(acc));
                 }
@@ -1191,7 +1199,11 @@ void hoist_uniform_if_const_loads(nir_shader *nir, bool aggressive, uint32_t max
 // BEFORE cloning pre_global_ir3_nir so BOTH lower_global_to_ir3_base_offset AND the
 // zero-spill fallback retain full CONST_SPEC=2 preamble hoisting into c[].
 void mark_speculatable_global_const_loads(nir_shader *nir) {
-    if (legacy_v34_mode()) return;
+    static const bool s_allow_preamble_hoist = []() {
+        const char *e = std::getenv("NM_AIR_PREAMBLE_GLOBAL_OPT");
+        return e && e[0] == '1' && e[1] == '\0';
+    }();
+    if (legacy_v34_mode() || !s_allow_preamble_hoist) return;
 
     auto is_u32_ext = [](nir_def *d) -> bool {
         if (!d || d->bit_size != 64u || d->num_components != 1u) return false;
@@ -5947,6 +5959,59 @@ bool run_frontend_nir_passes(nir_shader *nir, std::string &budget_err,
         };
         nir_foreach_function_impl (impl, sh) {
             scan_cf(scan_cf, &impl->body, 0u);
+        }
+    };
+
+    auto ir3_nir_cap_icache_loop_unroll = [](nir_shader *sh) {
+        static const int sCap = []() {
+            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_CAP");
+            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 0;
+        }();
+        if (sCap <= 0) return;
+        static const int sMinTotal = []() {
+            const char *e = std::getenv("NM_AIR_ICACHE_UNROLL_MIN_TOTAL");
+            return (e && e[0] != '\0') ? std::max(0, std::atoi(e)) : 900;
+        }();
+        nir_foreach_function_impl (impl, sh) {
+            unsigned total_insns = 0u;
+            nir_foreach_block (blk, impl) {
+                total_insns += exec_list_length(&blk->instr_list);
+            }
+            if (static_cast<int>(total_insns) < sMinTotal) continue;
+            auto count_cf = [](auto &self, struct exec_list *cf_list) -> unsigned {
+                unsigned n = 0u;
+                foreach_list_typed (nir_cf_node, node, node, cf_list) {
+                    if (node->type == nir_cf_node_block) {
+                        n += exec_list_length(&nir_cf_node_as_block(node)->instr_list);
+                    } else if (node->type == nir_cf_node_if) {
+                        nir_if *nif = nir_cf_node_as_if(node);
+                        n += self(self, &nif->then_list) + self(self, &nif->else_list);
+                    } else if (node->type == nir_cf_node_loop) {
+                        nir_loop *nl = nir_cf_node_as_loop(node);
+                        n += self(self, &nl->body);
+                    }
+                }
+                return n;
+            };
+            auto cap_loops = [&](auto &self, struct exec_list *cf_list) -> void {
+                foreach_list_typed (nir_cf_node, node, node, cf_list) {
+                    if (node->type == nir_cf_node_if) {
+                        nir_if *nif = nir_cf_node_as_if(node);
+                        self(self, &nif->then_list);
+                        self(self, &nif->else_list);
+                    } else if (node->type == nir_cf_node_loop) {
+                        nir_loop *nl = nir_cf_node_as_loop(node);
+                        self(self, &nl->body);
+                        if (!(nl->control & nir_loop_control_dont_unroll)) {
+                            unsigned body_insns = count_cf(count_cf, &nl->body);
+                            if (static_cast<int>(body_insns) > sCap) {
+                                nl->control = nir_loop_control_dont_unroll;
+                            }
+                        }
+                    }
+                }
+            };
+            cap_loops(cap_loops, &impl->body);
         }
     };
 
@@ -12653,6 +12718,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
     }
 
+    if ((entry.stage == AirStage::Vertex || entry.stage == AirStage::Fragment) &&
+        v->constlen > 252u && !key.safe_constlen) {
+        key.safe_constlen = 1;
+        struct ir3_shader_variant *v_safe_cl =
+            ir3_shader_get_variant(shader, &key, want_binning, opts.capture_disasm, nullptr, nullptr);
+        if (v_safe_cl && v_safe_cl->bin && v_safe_cl->info.size > 0 && v_safe_cl->info.sizedwords > 0) {
+            v = v_safe_cl;
+        }
+    }
     res.ir3_bytes.resize(v->info.size);
     std::memcpy(res.ir3_bytes.data(), v->bin, v->info.size);
 
