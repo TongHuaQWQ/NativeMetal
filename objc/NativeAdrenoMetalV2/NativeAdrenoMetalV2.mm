@@ -1434,8 +1434,19 @@ static void nm_v2_diag_logf(const char *fmt, ...) {
     if (ln <= 0) return;
     const size_t len = (size_t)ln < sizeof(line) ? (size_t)ln : (sizeof(line) - 1u);
 
-    fputs(line, stderr);
-    fflush(stderr);
+    static const bool sStderrDebug = []() -> bool {
+        const char *e = getenv("NATIVE_METAL_DEBUG");
+        return (e && e[0] != '\0' && strcmp(e, "0") != 0);
+    }();
+    const bool isErrorLine =
+        (strncmp(msg, "FAULT", 5) == 0) ||
+        (strstr(msg, "rc=-") != nullptr) ||
+        (strstr(msg, "FAIL") != nullptr) ||
+        (strstr(msg, "ERR") != nullptr);
+    if (sStderrDebug || isErrorLine) {
+        fputs(line, stderr);
+        fflush(stderr);
+    }
     const uint32_t prev = sBytesWritten.fetch_add((uint32_t)len, std::memory_order_relaxed);
     if (prev >= kMaxDiagBytes || sFileDenied.load(std::memory_order_relaxed)) return;
 
@@ -40129,9 +40140,12 @@ static inline Class nm_v2_device_superclass(void) {
 }
 - (NSUInteger)maxBufferLength {
     NMV2DeviceState *st = nm_v2_state(self);
-    return (st && st->_devInfo.max_bo_bytes)
-        ? (NSUInteger)st->_devInfo.max_bo_bytes
-        : (512u * 1024u * 1024u);
+    constexpr NSUInteger kMaxSafeBuf = 512u * 1024u * 1024u;
+    if (st && st->_devInfo.max_bo_bytes) {
+        const uint64_t bo = st->_devInfo.max_bo_bytes;
+        return (bo < (uint64_t)kMaxSafeBuf) ? (NSUInteger)bo : kMaxSafeBuf;
+    }
+    return kMaxSafeBuf;
 }
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 64); }
 - (NSUInteger)maxThreadgroupMemoryLength { return 32768; }
