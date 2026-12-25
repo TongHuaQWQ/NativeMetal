@@ -1199,7 +1199,7 @@ static inline BOOL nm_v2_scheduled_present_enabled_for_device(uint32_t chipId, N
     if (dev && (nm_v2_device_status_flags(dev) & (1u << 2)) != 0u) {
         return NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO;
 }
 static inline BOOL nm_v2_scheduled_present_enabled(uint32_t chipId) {
     return nm_v2_scheduled_present_enabled_for_device(chipId, nullptr);
@@ -2887,8 +2887,8 @@ static void nm_v2_ws_drain_pending_submits(void);
 __attribute__((constructor)) static void nm_v2_init_ca_pacing_from_bootargs(void) {
     if (!nm_v2_is_compositor_name(getprogname())) return;
 
-    // 1. ca-triple-buffer=1 -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
-    if (nm_v2_bootarg_set("ca-triple-buffer=1")) {
+    // 1. ca-triple-buffer (default on; override with ca-triple-buffer=0) -> CA_FORCE_TRIPLE_BUFFERED_LATENCY
+    if (!nm_v2_bootarg_set("ca-triple-buffer=0")) {
         auto setOption = reinterpret_cast<void (*)(unsigned, bool)>(dlsym(RTLD_DEFAULT, "CASetDebugOption"));
         auto optionName = reinterpret_cast<const char *(*)(unsigned)>(dlsym(RTLD_DEFAULT, "CAGetDebugOptionEnvVariableName"));
         unsigned index = ~0u;
@@ -17974,7 +17974,8 @@ static inline BOOL nm_v2_small_cs_tile63_enabled(uint32_t chipId) {
         if (e != nullptr && e[0] != '\0') return (strcmp(e, "0") != 0) ? 1 : 0;
         return -1;
     }();
-    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO) : ((chipId == NM_ADRENO750_CHIP_ID) ? YES : NO);
+    return (sEnv >= 0) ? (sEnv != 0 ? YES : NO)
+                       : ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO);
 }
 
 static inline uint32_t nm_v2_compute_use_res_flag(void) {
@@ -18004,7 +18005,7 @@ static inline BOOL nm_v2_heap_cs_only_ubwc_allowed(uint32_t chipId) {
     if (e && e[0] != '\0') {
         return (e[0] == '0' && e[1] == '\0') ? YES : NO;
     }
-    return (chipId == NM_ADRENO750_CHIP_ID) ? YES : NO;
+    return (chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? YES : NO;
 }
 
 static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *desc,
@@ -18038,7 +18039,7 @@ static inline uint16_t nm_v2_heap_color_layout_for_desc(MTLTextureDescriptor *de
     const BOOL isCpuAccessibleMode = nm_v2_cpu_accessible_storage(desc.storageMode);
     const BOOL sharedRtAllowed =
         (nm_v2_shared_rt_ubwc_allowed(chipId) && isCpuAccessibleMode &&
-         ((chipId == NM_ADRENO750_CHIP_ID) ? (isRt || isStorage) : isRt));
+         ((chipId == NM_ADRENO750_CHIP_ID || chipId == NM_ADRENO732_CHIP_ID) ? (isRt || isStorage) : isRt));
     if (mips == 1 && slices == 1 &&
         (desc.textureType == MTLTextureType2D ||
          desc.textureType == MTLTextureType2DMultisample ||

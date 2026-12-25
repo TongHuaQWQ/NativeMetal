@@ -1303,7 +1303,8 @@ static NmEmitStatus emit_command_batch_opts(const uint8_t *batch_bytes, size_t b
         return env && env[0] && env[0] != '0';
     }();
     const bool present_only = !force_full_present && limits.emit_ib1_preamble &&
-        limits.chip_id == NM_ADRENO750_CHIP_ID && hdr.command_count == 1 &&
+        (limits.chip_id == NM_ADRENO750_CHIP_ID || limits.chip_id == NM_ADRENO732_CHIP_ID) &&
+        hdr.command_count == 1 &&
         commands[0].opcode == NM_CMD_PRESENT_SCANOUT;
     IbWriter writer(limits, std::move(out), present_only);
     writer.reserve_words(std::min<size_t>(
